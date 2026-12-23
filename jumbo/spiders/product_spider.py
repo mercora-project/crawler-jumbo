@@ -134,6 +134,7 @@ class ProductSpider(scrapy.Spider):
         self.attr_labels: Dict[str, str] = {}
         self._pending_metadata = 0
         self._metadata_ready = False
+        self._metadata_failed = False
 
         self.redis_service: Optional[RedisService] = None
         self.streaming_redis = False
@@ -216,7 +217,7 @@ class ProductSpider(scrapy.Spider):
             scrapy.Request(
                 url=JUMBO_EN_CATEGORIES_URL,
                 method="POST",
-                body=json.dumps({"size": 500}),
+                body=json.dumps({"size": 1000}),
                 callback=self.parse_en_categories,
                 errback=self.handle_metadata_error,
                 dont_filter=True,
@@ -225,7 +226,7 @@ class ProductSpider(scrapy.Spider):
             scrapy.Request(
                 url=JUMBO_AR_CATEGORIES_URL,
                 method="POST",
-                body=json.dumps({"size": 500}),
+                body=json.dumps({"size": 1000}),
                 callback=self.parse_ar_categories,
                 errback=self.handle_metadata_error,
                 dont_filter=True,
@@ -234,7 +235,7 @@ class ProductSpider(scrapy.Spider):
             scrapy.Request(
                 url=JUMBO_EN_ATTRIBUTES_URL,
                 method="POST",
-                body=json.dumps({"size": 600}),
+                body=json.dumps({"size": 1000}),
                 callback=self.parse_en_attributes,
                 errback=self.handle_metadata_error,
                 dont_filter=True,
@@ -249,6 +250,7 @@ class ProductSpider(scrapy.Spider):
         batch_ids = target.get("ids") or extract_ids_from_batch_url(target.get("url") or "")
         batch_skus = target.get("skus") or []
         batch_url_paths = target.get("url_paths") or []
+        raw_sku = str(target.get("sku") or "").strip()
 
         if batch_ids:
             query_body = build_products_by_ids_query(batch_ids)
@@ -256,12 +258,16 @@ class ProductSpider(scrapy.Spider):
             query_body = build_products_by_skus_query(batch_skus)
         elif batch_url_paths:
             query_body = build_products_by_url_paths_query(batch_url_paths)
+        elif raw_sku and not raw_sku.startswith("batch:"):
+            tokens = [t.strip() for t in raw_sku.split(",") if t.strip()]
+            if not tokens:
+                return None
+            query_body = build_products_by_skus_query(tokens)
         else:
             url_path = extract_url_path_from_jumbo_url(target.get("url") or "")
             if url_path:
                 query_body = build_products_by_url_paths_query([url_path])
             else:
-                raw_sku = str(target.get("sku") or "").strip()
                 if not raw_sku:
                     return None
                 tokens = [t.strip() for t in raw_sku.split(",") if t.strip()]
@@ -393,25 +399,40 @@ class ProductSpider(scrapy.Spider):
 
     def parse_en_categories(self, response):
         self.en_cat_map = build_category_lookup(response.text)
+        if not self.en_cat_map:
+            self._metadata_failed = True
+            self.logger.error("Loaded 0 entries for Jumbo metadata (en_categories)")
         yield from self._on_metadata_done()
 
     def parse_ar_categories(self, response):
         self.ar_cat_map = build_category_lookup(response.text)
+        if not self.ar_cat_map:
+            self._metadata_failed = True
+            self.logger.error("Loaded 0 entries for Jumbo metadata (ar_categories)")
         yield from self._on_metadata_done()
 
     def parse_en_attributes(self, response):
         self.attr_map = build_attribute_lookup(response.text)
         self.attr_labels = build_attribute_labels(response.text)
+        if not self.attr_map:
+            self._metadata_failed = True
+            self.logger.error("Loaded 0 entries for Jumbo metadata (en_attributes)")
         yield from self._on_metadata_done()
 
     def handle_metadata_error(self, failure):
         kind = failure.request.meta.get("meta_kind", "unknown")
-        self.logger.warning("Failed to load Jumbo metadata (%s): %s", kind, failure.value)
+        self._metadata_failed = True
+        self.logger.error("Failed to load Jumbo metadata (%s): %s", kind, failure.value)
         yield from self._on_metadata_done()
 
     def _on_metadata_done(self):
         self._pending_metadata = max(0, self._pending_metadata - 1)
         if self._pending_metadata == 0 and not self._metadata_ready:
+            if self._metadata_failed or not self.en_cat_map or not self.ar_cat_map or not self.attr_map:
+                self.logger.error("Jumbo startup metadata incomplete; closing spider cleanly.")
+                if self.crawler and getattr(self.crawler, "engine", None):
+                    self.crawler.engine.close_spider(self, reason="metadata_load_failed")
+                return
             yield from self._dispatch_after_metadata()
 
     def spider_idle(self, spider=None):

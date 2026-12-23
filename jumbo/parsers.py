@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import hashlib
+import html
 import json
 import logging
 import re
@@ -230,7 +231,7 @@ def build_category_lookup(raw_body: Any) -> Dict[int, Dict[str, Any]]:
             cat_id = int(src["id"])
         except (TypeError, ValueError):
             continue
-        name = str(src.get("name") or "").strip()
+        name = html.unescape(str(src.get("name") or "")).strip()
         try:
             parent_id = int(src["parent_id"]) if src.get("parent_id") is not None else 0
         except (TypeError, ValueError):
@@ -340,6 +341,8 @@ def decode_attribute_value(
             return None
         if s in code_map:
             return code_map[s]
+        if code_map and s.isdigit():
+            return None
         return s
 
     if isinstance(raw_value, (list, tuple)):
@@ -353,6 +356,22 @@ def decode_attribute_value(
         return ", ".join(parts) if parts else None
 
     return _decode_one(raw_value)
+
+
+def _is_restricted_gs1_prefix(digits: str) -> bool:
+    length = len(digits)
+    if length == 13:
+        prefix2 = digits[:2]
+        return prefix2 in ("02", "04") or ("20" <= prefix2 <= "29")
+    if length == 12:
+        return digits[0] in ("2", "4")
+    if length == 8:
+        return digits[0] in ("0", "2")
+    if length == 14:
+        inner = digits[1:]
+        prefix2 = inner[:2]
+        return prefix2 in ("02", "04") or ("20" <= prefix2 <= "29")
+    return False
 
 
 def extract_valid_gtin(raw_barcodes: Any) -> Optional[str]:
@@ -399,6 +418,8 @@ def extract_valid_gtin(raw_barcodes: Any) -> Optional[str]:
         if len(digits) not in GTIN_LENGTH_PRIORITY:
             continue
         if len(set(digits)) <= 1:
+            continue
+        if _is_restricted_gs1_prefix(digits):
             continue
         if not validate_gtin(digits):
             continue
@@ -456,6 +477,16 @@ def extract_images(doc: Dict[str, Any], media_base: str = JUMBO_MEDIA_BASE) -> L
         if full not in seen:
             seen.add(full)
             urls.append(full)
+
+    if not urls:
+        for field in ("image", "small_image", "thumbnail"):
+            raw_path = str(doc.get(field) or "").strip()
+            if not raw_path or raw_path.lower() == "no_selection":
+                continue
+            full = raw_path if raw_path.startswith(("http://", "https://")) else f"{base}/{raw_path.lstrip('/')}"
+            if full not in seen:
+                seen.add(full)
+                urls.append(full)
     return urls
 
 
@@ -551,6 +582,10 @@ def parse_jumbo_product(
     stock_qty = stock_obj.get("qty")
 
     url_path = str(en_doc.get("url_path") or "").strip().lstrip("/")
+    if not url_path:
+        url_key = str(en_doc.get("url_key") or en_doc.get("slug") or "").strip().strip("/")
+        if url_key:
+            url_path = url_key if url_key.endswith(".html") else f"{url_key}.html"
     pdp_url = canonicalize_url(f"{JUMBO_STOREFRONT_BASE}/{url_path}") if url_path else canonicalize_url(f"{JUMBO_STOREFRONT_BASE}/{sku}")
 
     brand = _extract_brand(en_doc, attr_map)
@@ -565,7 +600,8 @@ def parse_jumbo_product(
     category_path = " > ".join(breadcrumbs_en)
     category_path_ar = " > ".join(breadcrumbs_ar)
 
-    name_ar = str((ar_doc or {}).get("name") or "").strip() or None
+    raw_name_ar = (ar_doc or {}).get("name")
+    name_ar = clean_title(str(raw_name_ar)) or None if raw_name_ar is not None else None
     images = extract_images(en_doc)
     feature_bullets = extract_features(en_doc)
     specs_dict = _extract_specs(en_doc, attr_map, attr_labels=attr_labels)

@@ -419,7 +419,7 @@ class CurlCffiDownloaderMiddleware:
             retry_reason: Optional[str] = None
             if status == 0:
                 retry_reason = "status=0"
-            elif request.method.upper() == "GET" and status == 200 and len(body_bytes.strip()) == 0:
+            elif request.method.upper() in ("GET", "POST") and status == 200 and len(body_bytes.strip()) == 0:
                 retry_reason = "empty 200 body"
             elif is_store_blocked(body_bytes, status, headers=raw_headers):
                 retry_reason = f"block/CAPTCHA (status={status})"

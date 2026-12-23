@@ -274,6 +274,16 @@ def validate_gtin(barcode: Optional[str]) -> bool:
     if len(set(code)) <= 1 or code in ("12345678", "123456789012", "1234567890123"):
         return False
 
+    # Reject GS1 restricted-circulation / retailer-internal prefixes
+    if len(code) == 13 and (code[:2] in ("02", "04") or "20" <= code[:2] <= "29"):
+        return False
+    if len(code) == 12 and code[0] in ("2", "4"):
+        return False
+    if len(code) == 8 and code[0] in ("0", "2"):
+        return False
+    if len(code) == 14 and (code[1:3] in ("02", "04") or "20" <= code[1:3] <= "29"):
+        return False
+
     # Verify check digit algorithm
     check_digit = int(code[-1])
     digits = [int(d) for d in code[:-1]]

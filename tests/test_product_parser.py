@@ -257,3 +257,116 @@ def test_brand_attribute_label_preferred_over_brand_code():
     parsed_fallback = parse_jumbo_product(doc_fallback, attr_map=attr_map, country=AE_COUNTRY)
     assert parsed_fallback is not None
     assert parsed_fallback["brand"] == "Sony"
+
+
+def test_extract_valid_gtin_rejects_restricted_gs1_prefixes():
+    # Restricted EAN-13 (02, 04, 20-29) even when mod-10 valid
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "2002820120010"}])) is None
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "0200000000004"}])) is None
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "0400000000008"}])) is None
+    # Restricted UPC-A (leading 2 or 4)
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "200000000004"}])) is None
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "400000000008"}])) is None
+    # Restricted EAN-8 (leading 0 or 2)
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "20000004"}])) is None
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "00000000"}])) is None
+    # Valid EAN-13 still passes
+    assert extract_valid_gtin(json.dumps([{"BarCodeValue": "6942138948646"}])) == "6942138948646"
+
+
+def test_decode_attribute_value_drops_unknown_numeric_option_id():
+    attr_map = {"RAM": {"101": "8GB", "102": "16GB"}}
+    assert decode_attribute_value("RAM", "101", attr_map) == "8GB"
+    assert decode_attribute_value("RAM", 9999, attr_map) is None
+    assert decode_attribute_value("RAM", [9999, 102], attr_map) == "16GB"
+    # Non-select attribute not in attr_map still keeps string value
+    assert decode_attribute_value("Weight", "250g", attr_map) == "250g"
+
+
+def test_extract_images_fallback_and_ignores_no_selection():
+    doc = {
+        "media_gallery": [],
+        "image": "no_selection",
+        "small_image": "/p/r/prod_small.jpg",
+        "thumbnail": "/p/r/prod_thumb.jpg",
+    }
+    assert extract_images(doc) == [
+        "https://mcprod.jumbo.ae/media/catalog/product/p/r/prod_small.jpg",
+        "https://mcprod.jumbo.ae/media/catalog/product/p/r/prod_thumb.jpg",
+    ]
+
+
+def test_product_parser_html_unescape_categories_and_url_key_fallback():
+    cat_map = build_category_lookup(
+        {
+            "hits": {
+                "hits": [
+                    {"_source": {"id": 10, "name": "TV &amp; Audio", "parent_id": 2, "level": 2}},
+                ]
+            }
+        }
+    )
+    assert cat_map[10]["name"] == "TV & Audio"
+
+    doc = {
+        "id": 555,
+        "sku": "SKU-555",
+        "name": "Sample TV",
+        "final_price_incl_tax": 999.0,
+        "url_path": "",
+        "url_key": "sample-tv-slug",
+        "category_ids": [10],
+    }
+    ar_doc = {"id": 555, "name": "تلفزيون  &amp; شاشة"}
+    parsed = parse_jumbo_product(doc, ar_doc=ar_doc, en_cat_map=cat_map, country=AE_COUNTRY)
+    assert parsed is not None
+    assert parsed["url"] == "https://www.jumbo.ae/sample-tv-slug.html"
+    attrs = json.loads(parsed["raw_attributes_json"])
+    assert attrs["name_ar"] == "تلفزيون & شاشة"
+    assert attrs["breadcrumbs"] == ["TV & Audio"]
+
+
+def test_loop_b_sku_precedence_and_metadata_failure_shutdown(monkeypatch):
+    from unittest.mock import MagicMock
+    from scrapy.crawler import Crawler
+    from scrapy.utils.project import get_project_settings
+    from twisted.python.failure import Failure
+    from jumbo.spiders.product_spider import ProductSpider
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "jumbo.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, save_to_redis="false")
+    spider.crawler.engine = MagicMock()
+
+    # Non-batch sku takes precedence over url_path
+    req = spider._make_en_batch_request(
+        {
+            "sku": "REAL-SKU-123",
+            "url": "https://www.jumbo.ae/old-seo-slug.html",
+            "country_code": "ae",
+        }
+    )
+    assert req is not None
+    body = json.loads(req.body)
+    assert body["query"] == {"terms": {"sku": ["REAL-SKU-123"]}}
+
+    # Batch sku falls through to url_path
+    req_batch = spider._make_en_batch_request(
+        {
+            "sku": "batch:ae:deadbeef",
+            "url": "https://www.jumbo.ae/current-seo-slug.html",
+            "country_code": "ae",
+        }
+    )
+    assert req_batch is not None
+    assert json.loads(req_batch.body)["query"] == {"terms": {"url_path": ["current-seo-slug.html"]}}
+
+    # Metadata failure triggers clean spider close
+    meta_reqs = spider._build_metadata_requests()
+    assert json.loads(meta_reqs[2].body)["size"] == 1000
+    spider._pending_metadata = 1
+    fail = Failure(RuntimeError("ES 500"))
+    fail.request = meta_reqs[0]
+    list(spider.handle_metadata_error(fail))
+    spider.crawler.engine.close_spider.assert_called_once_with(spider, reason="metadata_load_failed")
