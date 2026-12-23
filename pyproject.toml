@@ -1,0 +1,21 @@
+[project]
+name = "mercora-crawler-jumbo"
+version = "0.1.0"
+description = "Standalone Scrapy crawler for Jumbo Electronics (jumbo.ae)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "curl-cffi>=0.17.1",
+    "python-dotenv>=1.2.4",
+    "redis>=8.2.1",
+    "scrapy>=2.20.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,7 @@
+_commit: v0.1.5
+_src_path: /home/kian/my-projects/Mercora/crawlers/mercora-crawler-template
+allowed_domain: jumbo.ae
+country_code: ae
+currency: AED
+store_name: Jumbo Electronics
+store_slug: jumbo
